@@ -14,13 +14,59 @@ const transactionSchema = new mongoose.Schema({
 
     status: {
         type: String,
-        default: "pending"
+        enum: ["PENDING", "SENT", "COMPLETED", "FAILED", "REFUNDED"],
+        default: "PENDING"
     },
 
     reference: {
         type: String,
         default: () => Date.now().toString()
-    }
+    },
+
+    /* ====================================
+       WAVE INTEGRATION
+       ==================================== */
+
+    provider: {
+        type: String,
+        enum: ["WAVE", "MOMO", "PAYDUNYA", "CINETPAY"],
+        default: "WAVE"
+    },
+
+    checkoutId: {
+        type: String,
+        sparse: true
+    },
+
+    waveTransactionId: {
+        type: String,
+        sparse: true
+    },
+
+    paymentStatus: {
+        type: String,
+        enum: ["processing", "cancelled", "succeeded"],
+        default: "processing"
+    },
+
+    waveErrorCode: {
+        type: String,
+        sparse: true
+    },
+
+    waveErrorMessage: {
+        type: String,
+        sparse: true
+    },
+
+    clientReference: {
+        type: String,
+        unique: true,
+        sparse: true
+    },
+
+    successUrl: String,
+    errorUrl: String
 
 }, {
     timestamps: true

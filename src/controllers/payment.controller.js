@@ -1,14 +1,20 @@
 const mqttService = require("../services/mqtt.service");
+const waveService = require("../services/wave.service");
 
 const Transaction = require(
     "../models/transaction.model"
 );
 
+/*
+====================================
+CRÉER UN PAIEMENT WAVE
+====================================
+*/
 
 exports.createPayment = async (req, res) => {
     try {
 
-        const { montant, numero } = req.body;
+        const { montant, numero, successUrl, errorUrl } = req.body;
 
         // 1. VALIDATION
         if (!montant || montant <= 0) {
@@ -25,51 +31,168 @@ exports.createPayment = async (req, res) => {
             });
         }
 
-        // 2. CREATION TRANSACTION
+        if (!successUrl || !errorUrl) {
+            return res.status(400).json({
+                success: false,
+                message: "URLs de redirection requises"
+            });
+        }
+
+        // 2. CRÉATION TRANSACTION EN BASE
+        const clientReference = `TX-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
         const transaction = await Transaction.create({
             montant,
             numero,
-            status: "PENDING"
+            status: "PENDING",
+            provider: "WAVE",
+            clientReference,
+            successUrl,
+            errorUrl,
+            paymentStatus: "processing"
         });
 
-        // 3. ENVOI MQTT (machine ESP32)
+        // 3. CRÉATION SESSION WAVE CHECKOUT
+        const waveResponse = await waveService.createCheckoutSession(
+            montant,
+            numero,
+            successUrl,
+            errorUrl,
+            clientReference
+        );
+
+        if (!waveResponse.success) {
+            transaction.status = "FAILED";
+            transaction.waveErrorCode = waveResponse.errorCode;
+            transaction.waveErrorMessage = waveResponse.errorMessage;
+            await transaction.save();
+
+            return res.status(400).json({
+                success: false,
+                message: "Erreur création session Wave",
+                error: waveResponse.errorMessage
+            });
+        }
+
+        // 4. MISE À JOUR TRANSACTION AVEC DONNÉES WAVE
+        transaction.checkoutId = waveResponse.checkoutId;
+        transaction.waveTransactionId = waveResponse.waveTransactionId;
+        transaction.status = "SENT";
+        await transaction.save();
+
+        // 5. ENVOI MQTT (machine ESP32) - optionnel
         try {
             await mqttService.sendCommandToMachine({
                 action: "DISPENSE",
                 transactionId: transaction._id,
                 montant,
-                numero
+                numero,
+                waveCheckoutId: waveResponse.checkoutId
             });
-
-            transaction.status = "SENT";
-            await transaction.save();
-
         } catch (mqttError) {
-
-            transaction.status = "FAILED";
-            await transaction.save();
-
-            return res.status(500).json({
-                success: false,
-                message: "Erreur envoi machine MQTT"
-            });
+            console.warn("⚠️ Erreur MQTT (non-bloquant):", mqttError.message);
         }
 
-        // 4. REPONSE API
+        // 6. REPONSE API
         res.json({
             success: true,
-            message: "Paiement envoyé à la machine",
-            transaction
+            message: "Session Wave créée",
+            transaction: {
+                _id: transaction._id,
+                montant: transaction.montant,
+                numero: transaction.numero,
+                clientReference: transaction.clientReference,
+                checkoutId: transaction.checkoutId,
+                waveTransactionId: transaction.waveTransactionId,
+                paymentUrl: waveResponse.paymentUrl
+            }
         });
 
     } catch (error) {
-        console.log(error);
+        console.log("❌ Erreur createPayment:", error);
         res.status(500).json({
             success: false,
             message: "Erreur serveur"
         });
     }
 };
+
+/*
+====================================
+VÉRIFIER LE STATUT WAVE
+====================================
+*/
+
+exports.checkPaymentStatus = async (req, res) => {
+    try {
+
+        const { checkoutId } = req.params;
+
+        if (!checkoutId) {
+            return res.status(400).json({
+                success: false,
+                message: "checkoutId requis"
+            });
+        }
+
+        // Récupérer la transaction
+        const transaction = await Transaction.findOne({ checkoutId });
+
+        if (!transaction) {
+            return res.status(404).json({
+                success: false,
+                message: "Transaction introuvable"
+            });
+        }
+
+        // Vérifier le statut auprès de Wave
+        const waveStatus = await waveService.getCheckoutSession(checkoutId);
+
+        if (!waveStatus.success) {
+            return res.status(400).json({
+                success: false,
+                message: "Erreur récupération statut Wave"
+            });
+        }
+
+        // Mettre à jour la transaction
+        transaction.paymentStatus = waveStatus.paymentStatus;
+        transaction.checkoutStatus = waveStatus.checkoutStatus;
+
+        if (waveStatus.lastPaymentError) {
+            transaction.waveErrorCode = waveStatus.lastPaymentError.code;
+            transaction.waveErrorMessage = waveStatus.lastPaymentError.message;
+        }
+
+        // Déterminer le statut global
+        if (waveStatus.paymentStatus === "succeeded") {
+            transaction.status = "COMPLETED";
+        } else if (waveStatus.paymentStatus === "cancelled") {
+            transaction.status = "FAILED";
+        }
+
+        await transaction.save();
+
+        res.json({
+            success: true,
+            transaction,
+            waveData: waveStatus.data
+        });
+
+    } catch (error) {
+        console.log("❌ Erreur checkPaymentStatus:", error);
+        res.status(500).json({
+            success: false,
+            message: "Erreur serveur"
+        });
+    }
+};
+
+/*
+====================================
+OBTENIR TOUTES LES TRANSACTIONS
+====================================
+*/
 
 exports.getTransactions = async (req, res) => {
 
@@ -100,6 +223,12 @@ exports.getTransactions = async (req, res) => {
     }
 };
 
+/*
+====================================
+OBTENIR TRANSACTION PAR ID
+====================================
+*/
+
 exports.getTransactionById = async (req, res) => {
 
     try {
@@ -108,12 +237,6 @@ exports.getTransactionById = async (req, res) => {
         await Transaction.findById(
             req.params.id
         );
-
-        /*
-        ============================
-        TRANSACTION INTROUVABLE
-        ============================
-        */
 
         if (!transaction) {
 
@@ -124,12 +247,6 @@ exports.getTransactionById = async (req, res) => {
 
             });
         }
-
-        /*
-        ============================
-        REPONSE API
-        ============================
-        */
 
         res.json({
 
@@ -150,6 +267,12 @@ exports.getTransactionById = async (req, res) => {
         });
     }
 };
+
+/*
+====================================
+METTRE À JOUR LE STATUT
+====================================
+*/
 
 exports.updateTransactionStatus = async (req, res) => {
 
@@ -172,12 +295,6 @@ exports.updateTransactionStatus = async (req, res) => {
 
         );
 
-        /*
-        ============================
-        TRANSACTION INTROUVABLE
-        ============================
-        */
-
         if (!transaction) {
 
             return res.status(404).json({
@@ -187,12 +304,6 @@ exports.updateTransactionStatus = async (req, res) => {
 
             });
         }
-
-        /*
-        ============================
-        REPONSE API
-        ============================
-        */
 
         res.json({
 
@@ -208,6 +319,66 @@ exports.updateTransactionStatus = async (req, res) => {
 
         res.status(500).json({
 
+            success: false,
+            message: "Erreur serveur"
+
+        });
+    }
+};
+
+/*
+====================================
+REMBOURSEMENT WAVE
+====================================
+*/
+
+exports.refundPayment = async (req, res) => {
+    try {
+
+        const { transactionId } = req.params;
+
+        // Récupérer la transaction
+        const transaction = await Transaction.findById(transactionId);
+
+        if (!transaction) {
+            return res.status(404).json({
+                success: false,
+                message: "Transaction introuvable"
+            });
+        }
+
+        if (!transaction.checkoutId) {
+            return res.status(400).json({
+                success: false,
+                message: "Pas de checkout Wave pour cette transaction"
+            });
+        }
+
+        // Effectuer le remboursement Wave
+        const refundResult = await waveService.refundCheckout(transaction.checkoutId);
+
+        if (!refundResult.success) {
+            return res.status(400).json({
+                success: false,
+                message: "Erreur remboursement Wave",
+                error: refundResult.error
+            });
+        }
+
+        // Mettre à jour la transaction
+        transaction.status = "REFUNDED";
+        transaction.paymentStatus = "cancelled";
+        await transaction.save();
+
+        res.json({
+            success: true,
+            message: "Remboursement effectué",
+            transaction
+        });
+
+    } catch (error) {
+        console.log("❌ Erreur refundPayment:", error);
+        res.status(500).json({
             success: false,
             message: "Erreur serveur"
 

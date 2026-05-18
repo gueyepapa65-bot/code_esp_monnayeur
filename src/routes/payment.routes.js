@@ -8,13 +8,24 @@ const paymentController = require(
 
 /*
 ====================================
-CREATE PAYMENT
+CREATE PAYMENT (WAVE CHECKOUT)
 ====================================
 */
 
 router.post(
     "/create-payment",
     paymentController.createPayment
+);
+
+/*
+====================================
+CHECK PAYMENT STATUS
+====================================
+*/
+
+router.get(
+    "/status/:checkoutId",
+    paymentController.checkPaymentStatus
 );
 
 /*
@@ -39,9 +50,26 @@ router.get(
     paymentController.getTransactionById
 );
 
+/*
+====================================
+UPDATE TRANSACTION STATUS
+====================================
+*/
+
 router.put(
     "/:id/status",
     paymentController.updateTransactionStatus
+);
+
+/*
+====================================
+REFUND PAYMENT
+====================================
+*/
+
+router.post(
+    "/:transactionId/refund",
+    paymentController.refundPayment
 );
 
 module.exports = router;
